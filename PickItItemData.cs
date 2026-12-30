@@ -14,5 +14,4 @@ public class PickItItemData : ItemData
     }
 
     public ItemsOnGroundLabelElement.VisibleGroundItemDescription QueriedItem { get; }
-    public int AttemptedPickups { get; set; }
 }

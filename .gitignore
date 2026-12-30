@@ -389,3 +389,6 @@ System.Runtime.Handles.dll
 System.Runtime.Extensions.dll
 System.Runtime.CompilerServices.VisualC.dll
 Errors.txt
+
+# Local working notes and handoff docs
+/docs/

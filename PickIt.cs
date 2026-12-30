@@ -13,7 +13,6 @@ using System.Diagnostics;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
-using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using ExileCore.PoEMemory;
@@ -21,6 +20,7 @@ using SharpDX;
 using SDxVector2 = SharpDX.Vector2;
 using Vector2 = System.Numerics.Vector2;
 using Vector3 = System.Numerics.Vector3;
+using Vector4 = System.Numerics.Vector4;
 
 namespace PickIt;
 
@@ -36,6 +36,16 @@ public partial class PickIt : BaseSettingsPlugin<PickItSettings>
     public static PickIt Main;
     private readonly Stopwatch _sinceLastClick = Stopwatch.StartNew();
     private readonly ConditionalWeakTable<string, Regex> _regexes = [];
+    private readonly Dictionary<long, DateTime> _recentAttempts = [];
+    private InputHumanizerLink _humanizerLink;
+    private Type _humanizerBrokenType;
+    private string _humanizerBroken;
+    private string _humanizerWarning = "";
+    private const int AttemptCooldownMs = 300;
+    private const int HoverWaitMs = 60;
+    private const string HumanizerNotEnabled = "InputHumanizer is not enabled";
+    private const string HumanizerEnableHint =
+        "InputHumanizer is not enabled - enable the InputHumanizer plugin in the HUD\u0027s plugin list to use this option.";
 
     public PickIt()
     {
@@ -115,6 +125,22 @@ public partial class PickIt : BaseSettingsPlugin<PickItSettings>
 
         _inventoryItems = GameController.Game.IngameState.Data.ServerData.PlayerInventories[0].Inventory;
         if (Input.GetKeyState(Settings.LazyLootingPauseKey)) DisableLazyLootingTill = DateTime.Now.AddSeconds(2);
+
+        if (Settings.UseInputHumanizer.Value || _humanizerWarning.Length > 0)
+        {
+            var humanizerWhy = HumanizerUnavailable();
+            if (Settings.UseInputHumanizer.Value && humanizerWhy != null)
+            {
+                Settings.UseInputHumanizer.Value = false;
+                _humanizerWarning = humanizerWhy;
+                _SaveSettings();
+                DebugWindow.LogMsg($"PickIt: Use Input Humanizer switched itself off - {HumanizerNotEnabled}");
+            }
+            else if (humanizerWhy == null)
+            {
+                _humanizerWarning = "";
+            }
+        }
 
         return null;
     }
@@ -333,6 +359,156 @@ public partial class PickIt : BaseSettingsPlugin<PickItSettings>
         return gameWindowRect.Contains(center.X, center.Y);
     }
 
+    public void DrawUseInputHumanizer()
+    {
+        var use = Settings.UseInputHumanizer.Value;
+
+        if (ImGui.Checkbox("Use Input Humanizer##pickItUseInputHumanizer", ref use))
+        {
+            if (use && HumanizerUnavailable() is { } why)
+            {
+                _humanizerWarning = why;
+                use = false;
+            }
+            else if (use)
+            {
+                _humanizerWarning = "";
+            }
+
+            Settings.UseInputHumanizer.Value = use;
+            _SaveSettings();
+        }
+
+        ImGui.SameLine();
+        ImGui.TextDisabled("(?)");
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Move the cursor and click through the InputHumanizer plugin.");
+
+        if (!use && _humanizerWarning is { Length: > 0 } warning)
+        {
+            ImGui.PushTextWrapPos(0f);
+            ImGui.TextColored(new Vector4(1f, 0.75f, 0.2f, 1f), warning);
+            ImGui.PopTextWrapPos();
+        }
+    }
+
+    private string HumanizerUnavailable()
+    {
+        if (GameController?.PluginBridge == null) return null;
+        if (GetHumanizerTryGetController() == null) return HumanizerEnableHint;
+        return IsHumanizerPluginEnabled() ? null : HumanizerEnableHint;
+    }
+
+    private Func<string, object> GetHumanizerTryGetController()
+    {
+        return GameController?.PluginBridge?.GetMethod<Func<string, object>>("InputHumanizer.TryGetInputController");
+    }
+
+    private bool IsHumanizerPluginEnabled()
+    {
+        var plugins = PluginManager?.Plugins;
+        if (plugins == null) return false;
+        foreach (var wrapper in plugins)
+        {
+            if (!wrapper.IsEnable) continue;
+            var pluginType = wrapper.Plugin?.GetType();
+            if (pluginType?.FullName == "InputHumanizer.InputHumanizer" ||
+                string.Equals(wrapper.Name, "InputHumanizer", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        return false;
+    }
+
+    private InputHumanizerLink HumanizerLinkFor(Type controllerType)
+    {
+        if (_humanizerLink?.ControllerType == controllerType) return _humanizerLink;
+        if (_humanizerBrokenType != controllerType)
+        {
+            _humanizerLink = InputHumanizerLink.Bind(controllerType, out _humanizerBroken);
+            _humanizerBrokenType = _humanizerLink == null ? controllerType : null;
+            if (_humanizerLink == null)
+                DebugWindow.LogMsg($"PickIt: InputHumanizer controller does not fit ({_humanizerBroken})");
+        }
+
+        return _humanizerLink;
+    }
+
+    private bool IsHoveringLabel(Element label)
+    {
+        if (label == null) return false;
+        return GameController.IngameState.UIHoverElement is { Address: > 0 } hover &&
+               hover.Address == label.Address;
+    }
+
+    private bool WasRecentlyAttempted(Entity entity)
+    {
+        if (entity == null || entity.Address <= 0) return false;
+        var now = DateTime.UtcNow;
+        if (_recentAttempts.Count > 0)
+        {
+            List<long> expired = null;
+            foreach (var pair in _recentAttempts)
+            {
+                if (pair.Value <= now)
+                    (expired ??= []).Add(pair.Key);
+            }
+
+            if (expired != null)
+            {
+                foreach (var key in expired)
+                    _recentAttempts.Remove(key);
+            }
+        }
+
+        return _recentAttempts.TryGetValue(entity.Address, out var expiresAt) && expiresAt > now;
+    }
+
+    private void RememberAttempt(Entity entity, int ms = AttemptCooldownMs)
+    {
+        if (entity == null || entity.Address <= 0) return;
+        _recentAttempts[entity.Address] = DateTime.UtcNow.AddMilliseconds(ms);
+    }
+
+    private Vector2 GetClickPoint(Element label)
+    {
+        var rect = label.GetClientRect();
+        var point = rect.ClickRandomNum(5, 3);
+        if (rect.Right > rect.Left) point.X = Math.Clamp(point.X, rect.Left, rect.Right);
+        if (rect.Bottom > rect.Top) point.Y = Math.Clamp(point.Y, rect.Top, rect.Bottom);
+        return point + GameController.Window.GetWindowRectangleTimeCache.TopLeft.ToVector2Num();
+    }
+
+    private bool IsReadyToClick(Entity item, Element label, bool isChest)
+    {
+        if (!IsLabelClickable(label, null)) return false;
+        return isChest ? IsTargeted(item) : IsHoveringLabel(label);
+    }
+
+    private async SyncTask<bool> WaitForHover(Entity item, Element label, bool isChest, int timeoutMs = HoverWaitMs)
+    {
+        var started = Stopwatch.GetTimestamp();
+        while (true)
+        {
+            if (IsReadyToClick(item, label, isChest)) return true;
+            if (Stopwatch.GetElapsedTime(started).TotalMilliseconds >= timeoutMs) return false;
+            await TaskUtils.NextFrame();
+        }
+    }
+
+    private async SyncTask<bool> WaitForClickable(Entity item, Element label, bool isChest)
+    {
+        if (!await WaitForHover(item, label, isChest)) return false;
+        if (await CheckPortal(label)) return false;
+        return IsReadyToClick(item, label, isChest);
+    }
+
+    private void RecordClick(Entity item)
+    {
+        _sinceLastClick.Restart();
+        RememberAttempt(item);
+    }
+
     private bool IsPortalTargeted(LabelOnGround portalLabel)
     {
         if (portalLabel == null)
@@ -426,7 +602,6 @@ public partial class PickIt : BaseSettingsPlugin<PickItSettings>
                     return true;
                 }
 
-                pickUpThisItem.AttemptedPickups++;
                 await PickAsync(pickUpThisItem.QueriedItem.Entity, pickUpThisItem.QueriedItem.Label, pickUpThisItem.QueriedItem.ClientRect, () => { });
             }
         }
@@ -448,7 +623,7 @@ public partial class PickIt : BaseSettingsPlugin<PickItSettings>
             .Where(x => x.Entity?.Path != null && IsLabelClickable(x.Label, x.ClientRect))
             .Select(x => new PickItItemData(x, GameController))
             .Where(x => x.Entity != null
-                        && (!filterAttempts || x.AttemptedPickups == 0)
+                        && (!filterAttempts || !WasRecentlyAttempted(x.QueriedItem.Entity))
                         && DoWePickThis(x)
                         && (Settings.PickUpWhenInventoryIsFull || CanFitInventory(x))) ?? [];
     }
@@ -456,67 +631,87 @@ public partial class PickIt : BaseSettingsPlugin<PickItSettings>
     private async SyncTask<bool> PickAsync(Entity item, Element label, RectangleF? customRect, Action onNonClickable)
     {
         _isPickingUp = true;
-        var tryCount = 0;
-        while (tryCount < 3)
+
+        if (!IsLabelClickable(label, customRect))
         {
-            if (!IsLabelClickable(label, customRect))
-            {
-                onNonClickable();
-                return true;
-            }
-
-            if (!Settings.IgnoreMoving && GameController.Player.GetComponent<Actor>().isMoving)
-            {
-                if (item.DistancePlayer > Settings.ItemDistanceToIgnoreMoving.Value)
-                {
-                    await TaskUtils.NextFrame();
-                    continue;
-                }
-            }
-
-            if (Settings.UseMagicInput)
-            {
-                if (Settings.UnclickLeftMouseButton && Input.IsKeyDown(Keys.LButton))
-                {
-                    _unclickedMouse = true;
-                    Input.LeftUp();
-                }
-
-                if (_sinceLastClick.ElapsedMilliseconds > Settings.PauseBetweenClicks)
-                {
-                    GameController.PluginBridge.GetMethod<Action<Entity, uint>>("MagicInput.CastSkillWithTarget")(item, 0x400);
-                    _sinceLastClick.Restart();
-                    tryCount++;
-                }
-            }
-            else
-            {
-                var position = label.GetClientRect().ClickRandomNum(5, 3) + GameController.Window.GetWindowRectangleTimeCache.TopLeft.ToVector2Num();
-                if (_sinceLastClick.ElapsedMilliseconds > Settings.PauseBetweenClicks)
-                {
-                    if (!IsTargeted(item, label))
-                    {
-                        await SetCursorPositionAsync(position, item, label);
-                    }
-                    else
-                    {
-                        if (await CheckPortal(label)) return true;
-                        if (!IsTargeted(item, label))
-                        {
-                            await TaskUtils.NextFrame();
-                            continue;
-                        }
-
-                        Input.Click(MouseButtons.Left);
-                        _sinceLastClick.Restart();
-                        tryCount++;
-                    }
-                }
-            }
-
-            await TaskUtils.NextFrame();
+            onNonClickable();
+            return true;
         }
 
+        if (!Settings.IgnoreMoving && GameController.Player.GetComponent<Actor>().isMoving &&
+            item.DistancePlayer > Settings.ItemDistanceToIgnoreMoving.Value)
+        {
+            await TaskUtils.NextFrame();
+            return true;
+        }
+
+        if (WasRecentlyAttempted(item))
+            return true;
+
+        if (Settings.UseMagicInput)
+        {
+            if (Settings.UnclickLeftMouseButton && Input.IsKeyDown(Keys.LButton))
+            {
+                _unclickedMouse = true;
+                Input.LeftUp();
+            }
+
+            if (_sinceLastClick.ElapsedMilliseconds > Settings.PauseBetweenClicks)
+            {
+                GameController.PluginBridge.GetMethod<Action<Entity, uint>>("MagicInput.CastSkillWithTarget")(item, 0x400);
+                RecordClick(item);
+            }
+
+            return true;
+        }
+
+        if (!Settings.UseInputHumanizer.Value && _sinceLastClick.ElapsedMilliseconds <= Settings.PauseBetweenClicks)
+            return true;
+
+        var point = GetClickPoint(label);
+        var isChest = item.HasComponent<Chest>();
+
+        if (Settings.UseInputHumanizer.Value)
+        {
+            var tryGetController = GetHumanizerTryGetController();
+            if (tryGetController == null)
+                return true;
+
+            var controller = tryGetController(Name);
+            if (controller == null)
+                return true;
+
+            var disposable = controller as IDisposable;
+            try
+            {
+                var link = HumanizerLinkFor(controller.GetType());
+                if (link == null)
+                    return true;
+
+                DebugWindow.LogMsg($"Set cursor pos: {point}");
+                if (!await link.MoveMouse(controller, point))
+                    return true;
+                if (!await WaitForClickable(item, label, isChest))
+                    return true;
+                if (!await link.Click(controller, MouseButtons.Left))
+                    return true;
+            }
+            finally
+            {
+                disposable?.Dispose();
+            }
+
+            RecordClick(item);
+            return true;
+        }
+
+        DebugWindow.LogMsg($"Set cursor pos: {point}");
+        Input.SetCursorPos(point);
+        if (!await WaitForClickable(item, label, isChest))
+            return true;
+
+        Input.Click(MouseButtons.Left);
+        RecordClick(item);
         return true;
     }
 
@@ -533,21 +728,8 @@ public partial class PickIt : BaseSettingsPlugin<PickItSettings>
         return IsPortalTargeted(_portalLabel.Value);
     }
 
-    private static bool IsTargeted(Entity item, Element label)
+    private static bool IsTargeted(Entity item)
     {
-        if (item == null) return false;
-        if (item.GetComponent<Targetable>()?.isTargeted is { } isTargeted)
-        {
-            return isTargeted;
-        }
-
-        return label is { HasShinyHighlight: true };
-    }
-
-    private static async SyncTask<bool> SetCursorPositionAsync(Vector2 position, Entity item, Element label)
-    {
-        DebugWindow.LogMsg($"Set cursor pos: {position}");
-        Input.SetCursorPos(position);
-        return await TaskUtils.CheckEveryFrame(() => IsTargeted(item, label), new CancellationTokenSource(60).Token);
+        return item?.GetComponent<Targetable>()?.isTargeted == true;
     }
 }
